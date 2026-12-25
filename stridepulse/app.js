@@ -55,9 +55,10 @@ function read(table,key){
     req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);
   });
 }
-function write(data,key){
+function write(data,key,partial=null){
   return new Promise((resolve,reject)=>{
     const tx=db.transaction(Object.keys(data),'readwrite');
+    if(partial)tx.objectStore('files').delete(partial);
     for(const [table,obj] of Object.entries(data))tx.objectStore(table).put(obj,key);
     tx.oncomplete=resolve;tx.onabort=tx.onerror=()=>reject(tx.error);
   });
@@ -92,10 +93,10 @@ async function analyseFile(file){
     return {...await runScan(input,pcm.sampleRate),duration:pcm.duration,levels};
   }finally{ctx.close().catch(()=>{})}
 }
-async function storeTrack(file,title,id=handle(),created=Date.now(),grid=null){
+async function storeTrack(file,title,id=handle(),created=Date.now(),grid=null,partial=null){
   const info=grid||await analyseFile(file);
   const t={...info,id,title,detected:info.bpm,original:info.offset,created};
-  if(db)await write({tracks:t,files:file},id);
+  if(db)await write({tracks:t,files:file},id,partial);
   else t.temp=file;
   tracks.push(t);
   return t;
@@ -103,7 +104,7 @@ async function storeTrack(file,title,id=handle(),created=Date.now(),grid=null){
 async function presetPresent(p){
   if(tracks.some(t=>t.id===p.id))return true;
   // Preserve the ID, playlists and tempo edits of an identical manual import.
-  if(!p.sha256||!crypto.subtle)return false;
+  if(!p.sha256||!crypto.subtle||!p.info)return false;
   for(const t of tracks){
     if(Math.abs(t.duration-p.info.duration)>.5)continue;
     const file=t.temp||await read('files',t.id);
@@ -111,42 +112,93 @@ async function presetPresent(p){
   }
   return false;
 }
-async function fileHash(file){
-  const bytes=new Uint8Array(await crypto.subtle.digest('SHA-256',await file.arrayBuffer()));
-  return Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
+const downloads=new Map();
+function sizeLabel(n){
+  return n>=1e6?(n/1e6).toFixed(2)+' MB':Math.floor(n/1000)+' KB';
 }
-async function loadPreset(p){
-  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),45000);
-  try{
-    const response=await fetch(p.src,{signal:controller.signal,mode:'same-origin'});
-    if(!response.ok)throw Error('download');
-    const raw=await response.blob();
-    if(!raw.size||p.size&&raw.size!==p.size)throw Error('size');
-    if(p.sha256&&crypto.subtle&&await fileHash(raw)!==p.sha256)throw Error('file');
-    const file=p.type&&p.type!==raw.type?raw.slice(0,raw.size,p.type):raw;
-    await storeTrack(file,p.title,p.id,p.created,p.info);
-  }finally{clearTimeout(timer)}
+function transferPanel(){
+  const empty=!track()&&downloads.size>0;
+  $('downloads').hidden=!downloads.size;
+  $('player').classList.toggle('waiting',empty);
+  if(empty){
+    const pending=[...downloads.values()].some(v=>v.busy);
+    text('title',pending?'正在准备音乐':'内置歌曲未下载');
+    text('metadata',pending?'任意一首下载完成即可播放':'可以重试或导入本地歌曲');
+  }
+}
+function queuePreset(p){
+  const el=elem('div',null,'transfer'),heading=elem('div',null,'transferHead');
+  const name=elem('strong',p.title),status=elem('span'),amount=elem('small');
+  const meter=elem('progress'),retry=button('重试',()=>start(),'retry');
+  meter.setAttribute('aria-label',p.title+' 下载进度');retry.setAttribute('aria-label','重试下载 '+p.title);
+  heading.append(name,status,retry);el.append(heading,meter,amount);$('downloads').append(el);
+  const entry={busy:false,failed:false};
+  downloads.set(p.id,entry);
+  const part=db&&p.sha256&&p.size&&crypto.subtle?'partial:'+p.id+':'+p.sha256:null;
+  let lastUpdate=-Infinity,redraw,restored=false;
+  function notify(n,total,label){
+    // Avoid layout work on every tiny network packet during a workout.
+    const now=performance.now();
+    clearTimeout(redraw);
+    if(label==='下载中'&&status.textContent===label&&n!==total&&now-lastUpdate<80){
+      redraw=setTimeout(()=>notify(n,total,label),Math.ceil(80-(now-lastUpdate)));return;
+    }
+    lastUpdate=now;status.textContent=label;
+    if(total){
+      meter.max=total;meter.value=n;
+      amount.textContent=Math.floor(100*n/total)+'%　'+sizeLabel(n)+' / '+sizeLabel(total);
+    }else{
+      meter.removeAttribute('value');amount.textContent=sizeLabel(n);
+    }
+  }
+  const job=new SongDownload(p,notify,part?blob=>write({files:blob},part):null);
+  async function start(){
+    if(entry.busy)return;
+    entry.busy=true;entry.failed=false;retry.hidden=true;el.classList.remove('failed');
+    transferPanel();notify(job.received,job.total,'连接中');
+    try{
+      if(part&&!restored){
+        restored=true;
+        const old=await read('files',part).catch(()=>null);
+        if(old instanceof Blob&&old.size>0&&old.size<p.size)job.reset(old);
+      }
+      const file=await job.start();
+      job.report('保存中');
+      if(!await presetPresent(p)){
+        await storeTrack(file,p.title,p.id,p.created,p.info,part);
+        tracks.sort((a,b)=>a.created-b.created);
+        if(!state.active)order.reset();
+      }
+      downloads.delete(p.id);el.remove();
+      // A new track must never interrupt a playing or paused track, or change a playlist.
+      if(!track()&&tracks.length)await select(tracks[0].id,false);
+      else renderLibrary();
+    }catch(e){
+      entry.failed=true;el.classList.add('failed');retry.hidden=false;
+      const why=!navigator.onLine?'已离线':e.name==='QuotaExceededError'?'空间不足':
+        e.name==='AbortError'?'连接超时':e.message==='integrity'?'校验失败':e.message==='size'?'下载不完整':
+        /^HTTP \d+$/.test(e.message)?e.message:'连接中断';
+      notify(job.received,job.total,why);
+      console.warn('Preset download',p.id,e.name,e.message,job.received,job.total);
+    }finally{entry.busy=false;transferPanel()}
+  }
+  entry.start=start;
+  return start();
 }
 async function syncPresets(){
   const data=document.body.dataset.presets||document.documentElement.dataset.presets;
   if(native||!data)return;
   try{
-    const missing=[];
-    for(const p of JSON.parse(data))if(!await presetPresent(p))missing.push(p);
-    if(!missing.length)return;
-    if(!tracks.length){
-      text('title','正在载入内置歌曲…');text('metadata',missing.map(p=>p.title.split(' · ')[0]).join(' / '));
+    const jobs=[];
+    for(const p of JSON.parse(data)){
+      if(!downloads.has(p.id)&&!await presetPresent(p))jobs.push(queuePreset(p));
     }
-    text('progress','首次载入内置歌曲…');
-    const results=await Promise.allSettled(missing.map(loadPreset));
-    const failed=missing.filter((p,i)=>results[i].status==='rejected');
-    const full=results.some(r=>r.reason?.name==='QuotaExceededError');
-    const message=full?'本地空间不足，请清理后刷新':failed.length?'未能载入 '+failed.map(p=>p.title).join('、')+'，请联网刷新重试':'';
-    text('progress',message);
-    if(message)toast(message);
-    else if(state.active)toast('内置歌曲已加入「全部歌曲」');
+    return Promise.all(jobs);
   }catch{toast('内置歌曲暂时无法载入，仍可使用本地曲库')}
 }
+window.addEventListener('online',()=>{
+  for(const entry of downloads.values())if(entry.failed&&!entry.busy)entry.start();
+});
 async function addFiles(files){
   if(loading||active||!files.length)return;
   loading=true;$('import').disabled=true;
@@ -199,7 +251,7 @@ function renderLibrary(){
   for(const k of ['prev','next'])$(k).disabled=queue.length<2;
   text('gridNote',!t?'导入后自动分析音乐节奏':t.offset<0?'无可靠拍点，仅跟随速度':
     '固定拍点 · 按原曲 BPM 排列，调速策略决定播放速度');
-  drawWave();
+  transferPanel();drawWave();
 }
 function discontinuity(){
   control.reset();notes=[];prevClock=null;lastStep=performance.now();
@@ -355,7 +407,23 @@ function sample(t,x,y,z,rotation){
   samples.push([t,amp]);
   if(source==='device'&&rec)rec.raw.push([Math.round(t*1000),x,y,z,rotation].join(','));
 }
-let deviceCount=0;
+let deviceCount=0,deviceHz=0;
+// Use the recent continuous part of the waveform. Chrome can suspend sensors in the background.
+function updateSensorStatus(time){
+  const end=samples.length-1;
+  deviceHz=0;
+  if(!deviceCount)return false;
+  if(end<0||time-samples[end][0]>350){
+    text('sourceNote','信号中断，请保持前台');
+    return false;
+  }
+  let start=end;
+  while(start>0&&samples[start-1][0]>=time-5000&&samples[start][0]-samples[start-1][0]<=350)start--;
+  const span=samples[end][0]-samples[start][0];
+  if(span>=500)deviceHz=Math.round(1000*(end-start)/span);
+  text('sourceNote','正在采集');
+  return true;
+}
 function deviceSample(x,y,z,g){
   if(!active||source!=='device'||![x,y,z].every(Number.isFinite))return;
   const t=performance.now()-begin;
@@ -398,6 +466,7 @@ function setRunUI(){
 async function toggle(){
   if(preparing)return;
   if(loading){toast('正在读取文件，请稍候');return}
+  if(track()&&!url){toast('歌曲正在准备，请稍候');return}
   if(!track()||!url){$('files').click();return}
   if(active){
     try{
@@ -408,7 +477,7 @@ async function toggle(){
   preparing=true;
   try{
     if(source==='device')await allowMotion();
-    active=true;elapsed=0;deviceCount=0;motionOrigin=null;begin=performance.now();reading=null;prevAction=0;lastTick=-500;
+    active=true;elapsed=0;deviceCount=0;deviceHz=0;motionOrigin=null;begin=performance.now();reading=null;prevAction=0;lastTick=-500;
     samples=[];actions=[];discontinuity();motion=new Motion();
     if(trace){trace.i=0;trace.rot=0}
     audio.playbackRate=1;
@@ -488,7 +557,8 @@ function tick(now){
   }
   if(time-lastTick>=350){
     lastTick=time;
-    if(source!=='manual')reading=calibrating?null:motion.analyse();
+    const stale=source==='device'&&!updateSensorStatus(time);
+    if(source!=='manual')reading=calibrating||stale?null:motion.analyse();
     if(source!=='manual'&&reading){
       const r=reading,dt=60000/r.rate;
       let first=r.impact;
@@ -575,7 +645,7 @@ function display(){
   text('lag',active&&!audio.paused&&at!=null?(at>.5?'+':'')+Math.round(at):'–');
   text('speed',v.toFixed(3)+'×');
   text('status',!active?'待开始':calibrating?'空转校准中':audio.paused?'已暂停':control.status);
-  text('chartHint',!active&&source==='manual'?'模拟预览':source==='device'&&active?Math.round(1000*deviceCount/Math.max(1,elapsed))+' Hz':'近 5 秒');
+  text('chartHint',!active&&source==='manual'?'模拟预览':source==='device'&&active?(deviceHz||'–')+' Hz':'近 5 秒');
   if(!seekDrag){$('seek').value=audio.currentTime;text('position',format(audio.currentTime))}
   drawWave();drawScope();
 }
@@ -607,7 +677,7 @@ document.addEventListener('visibilitychange',()=>keepAwake());
 $('help').onclick=()=>sheet('使用说明',...[
  '点击播放开始运动并在本机记录。暂停只暂停音乐，点击结束并保存才停止记录。',
  '电脑上可拖动模拟步频，或用回放运动记录打开踏频导出的 ZIP 或 sensors.csv。模拟动作是等间隔参考信号。',
- '手机传感器需要安全来源和运动权限。请保持页面在前台。跑步机可打开空转校准，在最初 8 秒避免触碰手机。',
+ '手机传感器需要安全来源和运动权限。波形下方显示最近 5 秒连续采样的频率。锁屏或切到后台可能中断采样，请保持页面在前台。跑步机可打开空转校准，在最初 8 秒避免触碰手机。',
  '绿点是估计的动作，蓝线是音乐拍点。正偏差表示音乐拍点较晚。若声音偏晚可增加耳机延迟补偿。',
  '逐拍优先每次动作一拍，差距过大时切换整倍或分拍。轻调最多改变 5%。音高保持由浏览器播放器实现。',
  '根据歌曲前 3 分钟估计 BPM 和首拍，后续拍点等距排列。点歌名可以手动修正 BPM。',
@@ -624,7 +694,6 @@ async function init(){
   if(location.protocol!=='file:'&&'serviceWorker' in navigator&&!native)navigator.serviceWorker.register('./sw.js').catch(()=>{});
   try{db=await openDB();tracks=await read('tracks')}
   catch{toast('本地存储不可用，本次导入只在当前页面有效')}
-  await syncPresets();
   tracks.sort((a,b)=>a.created-b.created);
   for(const t of tracks){delete t.delta;delete t.varying}
   for(const l of state.lists)l.ids=l.ids.filter(id=>tracks.some(t=>t.id===id));
@@ -634,6 +703,7 @@ async function init(){
   if(state.id)await select(state.id,false);
   loading=false;$('import').disabled=false;$('play').disabled=false;
   renderLibrary();display();keepAwake();
+  void syncPresets();
   window.addEventListener('resize',display);
   setInterval(()=>{const now=performance.now();if(active)tick(now);if(!document.hidden&&now-graphicTime>(active?66:600)){display();graphicTime=now}},40);
 }
