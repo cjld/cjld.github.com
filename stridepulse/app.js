@@ -30,6 +30,7 @@ const hasMotion=!!native||(window.isSecureContext&&!!window.DeviceMotionEvent);
 const hasWake=!!native||!!navigator.wakeLock;
 let db,tracks=[],url=null,active=false,loading=false,unlocked=false,wake,toastTimer,source='manual',routeSeq=0;
 let motion=new Motion(),reading=null,trace=null,begin=0,elapsed=0,lastTick=-500,preparing=false,rec=null,calibrating=false;
+let scope=new ScopeTrace(),scopeFrame=0;
 let samples=[],actions=[],notes=[],prevClock=null,prevAction=0,lastStep=0,graphicTime=0,seekDrag=false;
 const text=(id,v)=>{if($(id).textContent!==String(v))$(id).textContent=v};
 const format=x=>new Date(Math.min(86399,Math.max(0,Number(x)||0))*1000).toISOString().slice(x>=3600?11:14,19);
@@ -388,7 +389,7 @@ function setSource(s){
   text('metricTitle',s==='manual'?'模拟步频':s==='file'?'回放频率':'动作频率');
   text('markLabel',s==='manual'?'模拟动作':s==='file'?'回放动作':'检测动作');
   text('sourceNote',s==='file'&&trace?format(trace.end/1000)+' · 换记录':'开始时授权运动传感器');
-  if(!active){samples=[];notes=[];actions=[];reading=null;elapsed=0}
+  if(!active){scope=new ScopeTrace();samples=[];notes=[];actions=[];reading=null;elapsed=0}
 }
 $('source').onchange=e=>{
   if(e.target.value==='file'){$('source').value=source;$('trace').click()}
@@ -402,9 +403,47 @@ $('trace').onchange=async e=>{
   catch(err){toast(err.message)}
   finally{loading=false}
 };
+// Keep sensor delivery and drawing independent of the three spectral searches.
+// The in-page Motion still holds the recent samples for immediate fallback.
+let detector=null,pending=[],inFlight=null;
+function stopDetector(){
+  detector?.terminate();detector=null;pending=[];inFlight=null;
+}
+function startDetector(){
+  if(!window.Worker||native||source!=='device'||location.protocol==='file:')return;
+  try{
+    const w=new Worker(document.querySelector('script[src^="engine.js"]').src);
+    detector=w;
+    w.onerror=e=>{e.preventDefault();if(w===detector)stopDetector()};
+    w.onmessage=({data})=>{
+      if(w!==detector||!active)return;
+      inFlight=null;
+      const time=performance.now()-begin;
+      if(time-data.at>350||data.at!==lastTick)return;
+      acceptReading(data.result,track(),time,audio.currentTime*1000);
+    };
+    if(motion.windows.some(w=>w.base))w.postMessage({base:motion.windows.map(w=>w.base)});
+  }catch{stopDetector()}
+}
+function requestReading(time){
+  if(!detector)return false;
+  if(inFlight!=null){
+    // Allow time for a cold worker script to load. Coalesce incoming samples
+    // into the next batch instead of queueing out-of-date tempo changes.
+    if(time-inFlight<1800)return true;
+    stopDetector();return false;
+  }
+  try{
+    detector.postMessage({batch:pending,at:time});
+    pending=[];inFlight=time;return true;
+  }catch{stopDetector();return false}
+}
 function sample(t,x,y,z,rotation){
+  if(detector)pending.push([t,x,y,z,rotation]);
   const amp=motion.sample(t,x,y,z,rotation);
-  samples.push([t,amp]);
+  const coarse=[x,y,z].every(v=>Math.abs(v*10-Math.round(v*10))<1e-6);
+  scope.push(t,amp,coarse);
+  samples.push(t);
   if(source==='device'&&rec)rec.raw.push([Math.round(t*1000),x,y,z,rotation].join(','));
 }
 let deviceCount=0,deviceHz=0;
@@ -413,13 +452,13 @@ function updateSensorStatus(time){
   const end=samples.length-1;
   deviceHz=0;
   if(!deviceCount)return false;
-  if(end<0||time-samples[end][0]>350){
+  if(end<0||time-samples[end]>350){
     text('sourceNote','信号中断，请保持前台');
     return false;
   }
   let start=end;
-  while(start>0&&samples[start-1][0]>=time-5000&&samples[start][0]-samples[start-1][0]<=350)start--;
-  const span=samples[end][0]-samples[start][0];
+  while(start>0&&samples[start-1]>=time-5000&&samples[start]-samples[start-1]<=350)start--;
+  const span=samples[end]-samples[start];
   if(span>=500)deviceHz=Math.round(1000*(end-start)/span);
   text('sourceNote','正在采集');
   return true;
@@ -451,6 +490,7 @@ async function allowMotion(){
   window.addEventListener('devicemotion',deviceEvent);
 }
 function detach(){
+  stopDetector();
   window.removeEventListener('devicemotion',deviceEvent);native?.postMessage('stop');
 }
 window.strideError=message=>toast(message);
@@ -478,15 +518,15 @@ async function toggle(){
   try{
     if(source==='device')await allowMotion();
     active=true;elapsed=0;deviceCount=0;deviceHz=0;motionOrigin=null;begin=performance.now();reading=null;prevAction=0;lastTick=-500;
-    samples=[];actions=[];discontinuity();motion=new Motion();
+    scope=new ScopeTrace();samples=[];actions=[];discontinuity();motion=new Motion();
     if(trace){trace.i=0;trace.rot=0}
     audio.playbackRate=1;
     rec={id:handle(),date:Date.now(),source,track:track().title,events:[],raw:[],rows:[]};
     calibrating=source==='device'&&$('calibrate').checked;eventRow(calibrating?'calibrate_begin':'start');
-    if(!calibrating)await audio.play();
+    if(!calibrating){startDetector();await audio.play()}
     else{audio.muted=true;await audio.play();audio.pause();audio.currentTime=0;audio.muted=false}
     if(source==='device')text('sourceNote',deviceCount?'正在采集':'等待手机信号');
-    setRunUI();keepAwake();
+    setRunUI();keepAwake();animateScope();
   }catch(err){
     audio.muted=false;active=false;detach();rec=null;setRunUI();toast(err.message||'无法播放');
   }finally{preparing=false}
@@ -496,7 +536,7 @@ $('play').onclick=()=>{if(calibrating&&active){toast('空转校准中');return}t
 async function finish(){
   if(!active)return;
   elapsed=performance.now()-begin;
-  active=false;detach();audio.pause();audio.currentTime=0;audio.playbackRate=1;calibrating=false;setRunUI();eventRow('stop');
+  cancelAnimationFrame(scopeFrame);active=false;detach();audio.pause();audio.currentTime=0;audio.playbackRate=1;calibrating=false;setRunUI();eventRow('stop');
   const row=rec;rec=null;row.duration=elapsed;
   text('sourceNote',source==='file'?format(trace.end/1000)+' · 换记录':'开始时授权运动传感器');
   try{
@@ -530,6 +570,18 @@ $('history').onclick=async()=>{
   if(!records.length)body.append(elem('p','结束运动后会在本机保存记录。'));
   sheet('运动记录',body);
 };
+function acceptReading(result,t,time,pos){
+  if(!active||!t||!rec)return;
+  reading=result;
+  if(source!=='manual'&&reading){
+    const r=reading,dt=60000/r.rate;
+    let first=r.impact;
+    if(prevAction&&first-prevAction<1200)while(first-dt>prevAction+dt*.56)first-=dt;
+    for(let p=first;p<=r.impact;p+=dt)if(p>prevAction+dt*.56)actions.push(prevAction=p);
+  }
+  control.update(reading,t,state.policy,pos,time,state.delay,audio.playbackRate,!audio.paused);
+  rec.rows.push([Math.round(time*1000),'tick',reading?.rate?.toFixed(3)||0,t.bpm,audio.playbackRate.toFixed(5),control.lag?.toFixed(1)||'',Math.round(pos),state.mode,fixedBeats,+!audio.paused,t.id].join(','));
+}
 function tick(now){
   const t=track(),time=now-begin;
   if(!active||!t)return;
@@ -547,7 +599,7 @@ function tick(now){
   }
   const pos=audio.currentTime*1000;
   if(calibrating&&time>=8000){
-    motion.analyse(true);calibrating=false;eventRow('calibrated');audio.play().catch(()=>toast('请点击播放'));
+    motion.analyse(true);calibrating=false;startDetector();eventRow('calibrated');audio.play().catch(()=>toast('请点击播放'));
   }
   if(source==='manual'){
     const period=60000/state.rate;
@@ -558,15 +610,9 @@ function tick(now){
   if(time-lastTick>=350){
     lastTick=time;
     const stale=source==='device'&&!updateSensorStatus(time);
-    if(source!=='manual')reading=calibrating||stale?null:motion.analyse();
-    if(source!=='manual'&&reading){
-      const r=reading,dt=60000/r.rate;
-      let first=r.impact;
-      if(prevAction&&first-prevAction<1200)while(first-dt>prevAction+dt*.56)first-=dt;
-      for(let p=first;p<=r.impact;p+=dt)if(p>prevAction+dt*.56)actions.push(prevAction=p);
-    }
-    control.update(reading,t,state.policy,pos,time,state.delay,audio.playbackRate,!audio.paused);
-    rec.rows.push([Math.round(time*1000),'tick',reading?.rate?.toFixed(3)||0,t.bpm,audio.playbackRate.toFixed(5),control.lag?.toFixed(1)||'',Math.round(pos),state.mode,fixedBeats,+!audio.paused,t.id].join(','));
+    if(stale||calibrating)acceptReading(null,t,time,pos);
+    else if(source==='manual')acceptReading(reading,t,time,pos);
+    else if(!requestReading(time))acceptReading(motion.analyse(),t,time,pos);
   }
   if(!audio.paused){
     const dt=Math.min(.09,(now-lastStep)/1000),delta=control.request-audio.playbackRate;
@@ -581,15 +627,21 @@ function tick(now){
     if(!prevClock||pos!==prevClock.pos)prevClock={pos,time};
   }else prevClock=null;
   lastStep=now;
-  for(const data of [samples,actions,notes])while(data.length&&(data===samples?data[0][0]:data[0])<time-6000)data.shift();
+  for(const data of [samples,actions,notes])while(data.length&&data[0]<time-6000)data.shift();
 }
 function canvas(id){
   const cv=$(id),d=Math.min(window.devicePixelRatio||1,2),w=cv.clientWidth,h=cv.clientHeight;
   if(cv.width!==Math.round(w*d)||cv.height!==Math.round(h*d)){cv.width=Math.round(w*d);cv.height=Math.round(h*d)}
   const c=cv.getContext('2d');c.setTransform(d,0,0,d,0,0);c.clearRect(0,0,w,h);return [c,w,h];
 }
+function animateScope(){
+  if(!active)return;
+  drawScope();
+  scopeFrame=requestAnimationFrame(animateScope);
+}
 function drawScope(){
-  const [c,w,h]=canvas('scope'),x=t=>w*(1-(elapsed-t)/5000);
+  const now=active?performance.now()-begin:elapsed;
+  const [c,w,h]=canvas('scope'),x=t=>w*(1-(now-t)/5000);
   c.fillStyle='#233038';
   for(let i=0;i<20;i++)c.fillRect(i*w/20,0,.7,h);
   for(let i=1;i<5;i++)c.fillRect(0,i*h/5,w,.7);
@@ -608,22 +660,36 @@ function drawScope(){
       curve.push([i,y]);
     }
   }else{
-    const bins=new Float32Array(Math.max(1,Math.floor(w/2)));
-    for(const [t,amp] of samples){const i=Math.floor(x(t)/2);if(i>=0&&i<bins.length)bins[i]=Math.max(bins[i],amp)}
-    const scale=Math.max(.0001,...bins);
-    for(let i=0;i<bins.length;i++)curve.push([i*2,bins[i]/scale]);
+    let previous;
+    for(const [t,value] of scope.points){
+      if(t<now-5100)continue;
+      curve.push([x(t),Math.min(1,value/scope.scale),previous==null||t-previous>350]);
+      previous=t;
+    }
   }
   const fade=c.createLinearGradient(0,h*.16,0,h);fade.addColorStop(0,'#c6fb654d');fade.addColorStop(1,'#c6fb6503');
-  c.beginPath();
-  for(const [u,v] of curve)c.lineTo(u,h*.86-v*h*.64);
-  c.lineWidth=1.8;c.strokeStyle='#c6fb65';c.stroke();c.lineTo(w,h);c.lineTo(0,h);c.fillStyle=fade;c.fill();
+  c.lineWidth=1.6;c.lineJoin='round';c.strokeStyle='#c6fb65';c.fillStyle=fade;
+  function finishLine(left,right){
+    c.stroke();c.lineTo(right,h);c.lineTo(left,h);c.closePath();c.fill();
+  }
+  let left,right;
+  for(const [u,v,gap] of curve){
+    const y=h*.92-v*h*.73;
+    if(gap||left==null){
+      if(left!=null)finishLine(left,right);
+      c.beginPath();c.moveTo(u,y);left=u;
+    }else c.lineTo(u,y);
+    right=u;
+  }
+  if(left!=null)finishLine(left,right);
+  else{c.beginPath();c.moveTo(0,h*.92);c.lineTo(w,h*.92);c.stroke()}
   for(const at of bars){
     c.fillStyle='#81d9fcb5';c.fillRect(x(at)-.8,7,1.6,h-14);c.fillStyle='#81d9fc';c.fillRect(x(at)-2.5,6,5,5);
   }
   for(const at of dots){
     c.beginPath();c.arc(x(at),h*.14,3.6,0,Math.PI*2);c.strokeStyle='#0e151a';c.stroke();c.fillStyle='#c6fb65';c.fill();
   }
-  if(!curve.length||(!active&&source!=='manual')){
+  if(!active&&!elapsed&&source!=='manual'){
     c.fillStyle='#9cabaf';c.font='13px system-ui';c.textAlign='center';
     c.fillText(source==='file'?'点播放，按记录的时间回放':'开始运动后显示传感器波形',w/2,h/2);
   }
@@ -647,7 +713,7 @@ function display(){
   text('status',!active?'待开始':calibrating?'空转校准中':audio.paused?'已暂停':control.status);
   text('chartHint',!active&&source==='manual'?'模拟预览':source==='device'&&active?(deviceHz||'–')+' Hz':'近 5 秒');
   if(!seekDrag){$('seek').value=audio.currentTime;text('position',format(audio.currentTime))}
-  drawWave();drawScope();
+  drawWave();if(!active)drawScope();
 }
 $('seek').oninput=e=>{seekDrag=true;text('position',format(+e.target.value));drawWave()};
 $('seek').onchange=e=>{if(track())audio.currentTime=+e.target.value;seekDrag=false;eventRow('seek_'+Math.round(1000*audio.currentTime))};
@@ -678,6 +744,7 @@ $('help').onclick=()=>sheet('使用说明',...[
  '点击播放开始运动并在本机记录。暂停只暂停音乐，点击结束并保存才停止记录。',
  '电脑上可拖动模拟步频，或用回放运动记录打开踏频导出的 ZIP 或 sensors.csv。模拟动作是等间隔参考信号。',
  '手机传感器需要安全来源和运动权限。波形下方显示最近 5 秒连续采样的频率。锁屏或切到后台可能中断采样，请保持页面在前台。跑步机可打开空转校准，在最初 8 秒避免触碰手机。',
+ '绿色曲线按时间分段显示振动强度，平滑处理只用于显示。采样率降低时，会结合加速度和陀螺仪的共同节奏。',
  '绿点是估计的动作，蓝线是音乐拍点。正偏差表示音乐拍点较晚。若声音偏晚可增加耳机延迟补偿。',
  '逐拍优先每次动作一拍，差距过大时切换整倍或分拍。轻调最多改变 5%。音高保持由浏览器播放器实现。',
  '根据歌曲前 3 分钟估计 BPM 和首拍，后续拍点等距排列。点歌名可以手动修正 BPM。',

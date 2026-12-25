@@ -134,6 +134,39 @@ class Tempo{
   }
 }
 
+// The plot is computed once per sample on the sensor clock, never in screen pixels.
+// Keep the same >=28 ms RMS blocks as Android. This never feeds the detector.
+class ScopeTrace {
+  constructor(){
+    this.points=[];this.scale=.01;this.start=null;
+  }
+  push(t,impact,quantized=false){
+    if(this.start==null||t-this.last>350){
+      this.start=this.last=t;this.n=this.power=0;this.blocks=[];this.coarse=true;
+      return;
+    }
+    this.coarse=this.coarse&&quantized;
+    this.last=t;this.n++;this.power+=impact*impact;
+    const span=t-this.start;
+    if(span<28)return;
+    const v=Math.sqrt(this.power/this.n),at=(this.start+t)*.5;
+    this.start=t;this.power=this.n=0;
+    // A centered three-block filter reduces quantization flicker. Keep the center timestamp.
+    this.blocks.push([at,v]);
+    if(this.blocks.length<3)return;
+    const [a,b,c]=this.blocks;
+    this.blocks.shift();
+    this.points.push([b[0],(a[1]+2*b[1]+c[1])*.25]);
+    while(this.points[0][0]<t-5200)this.points.shift();
+    let peak=.0005,sum=0;
+    for(const point of this.points){peak=Math.max(peak,point[1]);sum+=point[1]}
+    // One 0.1 m/s² rounding step must not fill the graph on a still phone.
+    const floor=this.coarse?.30:.0005;
+    const target=Math.max(floor,peak*.22,Math.min(peak,sum*3.1/this.points.length));
+    this.scale=Math.max(floor,target+(this.scale-target)*Math.pow(.67,span/70));
+  }
+}
+
 /* Timestamps in milliseconds, acceleration m/s² and angular velocity rad/s.
  * Keep the 3.2 / 6.5 / 15 second windows separate, using the same five
  * channels and 0.5 per minute search as the Android implementation. */
@@ -144,8 +177,8 @@ class Motion {
   }
   sample(time,x,y,z,rotation=0){
     if(![time,x,y,z].every(Number.isFinite))return 0;
-    if(this.last&&time-this.last[0]>350){this.last=null;this.rows=[];this.lock=false;this.votes=0;
-      for(const w of this.windows){w.prev=0;w.stable=0}}
+    if(this.last&&time-this.last[0]>350){this.last=null;this.rows=[];this.lock=false;this.votes=this.fast=this.good=0;
+      for(const w of this.windows){w.prev=w.misses=w.stable=0}}
     const idx=Math.floor(time/10),impact=this.last?Math.hypot(x-this.last[1],y-this.last[2],z-this.last[3]):0;
     this.last=[time,x,y,z];
     let row=this.rows[this.rows.length-1];
@@ -162,7 +195,9 @@ class Motion {
     const slow=w.size===1500,quick=w.size===320;
     if(n<(slow?765:quick?245:380))return null;
     let ix=0;while(a[ix].i<first)ix++;
-    if(a.length-ix<.32*n)return null;
+    const observed=a.length-ix-1;
+    if(observed<.35*n)return null;
+    const sparse=!slow&&observed<.8*n;
     const wave=Array.from({length:5},()=>new Float64Array(n)),energy=[],weight=new Float64Array(n);
     let mass=0;
     for(let i=0;i<n;i++){
@@ -190,16 +225,21 @@ class Motion {
     const lo=slow?26:116,hi=slow?136:432, scores=new Float64Array(450),angle=[],channel=[];
     const noise=calibrate?Array.from({length:5},()=>new Float64Array(450)):null;
     const rx=new Float64Array(5),im=new Float64Array(5);
+    const [x,y,z,impact,rotation]=wave;
     let best=-1,peak=lo;
     for(let f=lo;f<=hi;f++){
       const theta=2*Math.PI*f/12000,cs=Math.cos(theta),sn=Math.sin(theta);
       let u=1,v=0;
-      rx.fill(0);im.fill(0);
+      // Same five accumulators as Motion.java. Avoid per-channel array traffic in this loop.
+      let ax=0,bx=0,ay=0,by=0,az=0,bz=0,ai=0,bi=0,ag=0,bg=0;
       for(let i=n-1;i>=0;i--){
-        for(let c=0;c<5;c++){rx[c]+=wave[c][i]*u;im[c]+=wave[c][i]*v}
-        const x=u*cs-v*sn;v=v*cs+u*sn;u=x;
+        ax+=x[i]*u;bx+=x[i]*v;ay+=y[i]*u;by+=y[i]*v;az+=z[i]*u;bz+=z[i]*v;
+        ai+=impact[i]*u;bi+=impact[i]*v;ag+=rotation[i]*u;bg+=rotation[i]*v;
+        const a=u*cs-v*sn;v=v*cs+u*sn;u=a;
       }
-      let high=-1,sum=0,pc=0;
+      rx[0]=ax;im[0]=bx;rx[1]=ay;im[1]=by;rx[2]=az;im[2]=bz;
+      rx[3]=ai;im[3]=bi;rx[4]=ag;im[4]=bg;
+      let high=-1,sum=0,pc=0,impactScore=0,rotationScore=0;
       for(let c=0;c<5;c++){
         const amp=2*Math.hypot(rx[c],im[c])/mass;
         let score=amp/(energy[c]+1e-9);
@@ -210,6 +250,8 @@ class Motion {
           let base=0;for(let d=-4;d<=4;d++)base=Math.max(base,w.base[c][f+d]);
           score*=Math.max(.06,1-1.22*base/(amp+1e-12));
         }
+        if(c===3)impactScore=score;
+        if(c===4)rotationScore=score;
         sum+=score*score;
         if(score>high){high=score;pc=c}
       }
@@ -217,6 +259,9 @@ class Motion {
       if(!slow&&2*Math.hypot(rx[3],im[3])/(mass*(energy[3]+1e-9))>.17)pc=3;
       angle[f]=Math.atan2(im[pc],rx[pc]);
       scores[f]=.67*high+.33*Math.sqrt(sum);
+      // With sparse accelerometer events some impacts go missing. Reward a common
+      // frequency in both envelopes, after subtracting the empty-belt spectrum.
+      if(sparse)scores[f]+=.5*Math.sqrt(impactScore*rotationScore/(1.45*.60));
       const rank=scores[f]*(w.prev?1+.15*Math.exp(-(((f/2-w.prev)/(slow?3:8))**2)):1);
       if(rank>best){best=rank;peak=f}
     }
@@ -235,7 +280,9 @@ class Motion {
       if(k>1e-8)d=Math.max(-.5,Math.min(.5,(scores[peak+1]-scores[peak-1])/(2*k)));
     }
     const rate=(peak+d)/2,min=slow?2.2:quick?2.15:channel[peak]===3?2.5:2.22;
-    const strong=snr>=min&&strength>=(slow?.22:quick?.42:.156);
+    // While the short window is filling, a single bump can look periodic.
+    const startup=quick&&sparse&&n<w.size;
+    const strong=snr>=(startup?3.2:min)&&strength>=(slow?.22:quick?.42:.156);
     w.stable=!strong?0:Math.abs(rate-w.pending)<(slow?2.8:quick?9:6)?w.stable+1:1;w.pending=rate;
     const near=w.prev>0&&Math.abs(w.prev-rate)<(slow?3.5:9);
     if(strong&&(near||w.stable>=(slow||quick?2:3))){
@@ -248,7 +295,7 @@ class Motion {
   }
   analyse(calibrate=false){
     const [a,b,c]=this.windows.map(w=>this.search(w,calibrate));
-    if(calibrate){this.rows=[];this.last=null;return null}
+    if(calibrate){this.rows=[];this.last=null;this.lock=false;this.votes=this.fast=this.good=0;return null}
     let r=a&&a.snr>=2.28&&a.strength>=.44?a:b;
     if(r&&r===a&&b&&Math.abs(a.rate-b.rate)<2)r.rate=.7*a.rate+.3*b.rate;
     const half=c&&c.rate<59&&c.strength>1.05&&c.snr>=3&&c.channel<3&&r&&r.channel===3
@@ -256,7 +303,7 @@ class Motion {
     if(half||c&&c.strength>.37&&c.snr>=(this.lock?2.2:3)&&(!r||c.rate<59||c.strength>r.strength*1.4)
       &&(!r||(r.rate<62&&c.rate<59)||c.strength>r.strength*(this.lock?.88:1.25))){
       this.votes++;this.fast=0;
-    }else{this.votes=0;this.fast++}
+    }else{this.votes=0;if(r||!c)this.fast++}
     if(this.votes>=2)this.lock=true;if(this.fast>=3)this.lock=false;
     if(this.lock&&c)r=c;
     else if(r&&r.rate<75&&r.snr<2.85&&r.strength<.55)r=null;
@@ -266,4 +313,12 @@ class Motion {
     return this.good>=3?r:null;
   }
 }
-if(typeof module!=='undefined')module.exports={analyse,waveform,beatCount,PlayOrder,Motion,Tempo,beatAt,nearestBeat};
+if(typeof WorkerGlobalScope!=='undefined'&&self instanceof WorkerGlobalScope){
+  const detector=new Motion();
+  self.onmessage=({data:{batch,at,base}})=>{
+    if(base){detector.windows.forEach((w,i)=>w.base=base[i]);return}
+    for(const row of batch)detector.sample(...row);
+    self.postMessage({at,result:detector.analyse()});
+  };
+}
+if(typeof module!=='undefined')module.exports={analyse,waveform,beatCount,PlayOrder,ScopeTrace,Motion,Tempo,beatAt,nearestBeat};
