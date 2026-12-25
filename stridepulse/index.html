@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0f12"><meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="踏频">
+<title>踏频 · Stride Pulse</title>
+<link rel="icon" href="icon.svg"><link rel="apple-touch-icon" href="icon-192.png">
+<link rel="manifest" href="app.webmanifest"><link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <div class="brand"><img src="icon.svg" alt="" width="38" height="38"><h1>踏频</h1><span>STRIDE PULSE</span></div>
+  <nav><button id="history" class="muted"><i data-icon="history"></i>记录</button><button id="import" class="primary"><i data-icon="plus"></i>导入歌曲</button></nav>
+  <input type="file" id="files" accept="audio/*,video/mp4,.m4a,.mp3,.wav,.flac,.ogg,.mp4" multiple hidden>
+</header>
+<main>
+  <div class="left">
+    <section class="signal">
+      <div class="line"><h2><i data-icon="pulse"></i>运动节奏</h2><div class="clock"><b id="lamp"></b><time id="duration">00:00</time></div></div>
+      <div class="metrics">
+        <div><p id="metricTitle">模拟步频</p><div class="value"><strong id="rate">168</strong><small>次 / 分</small></div></div>
+        <div><p>音乐速度</p><div class="value"><strong id="musicBpm">–</strong><small>BPM</small></div></div>
+        <div><p>拍点偏差</p><div class="value"><strong id="lag">–</strong><small id="lagUnit">ms</small></div></div>
+      </div>
+      <div class="chart"><canvas id="scope" aria-label="最近五秒的振动波形与音乐拍点"></canvas></div>
+      <div class="line legend"><span><b></b><em id="markLabel">模拟动作</em></span><span><b></b>音乐拍点</span><small id="chartHint">近 5 秒</small></div>
+      <div class="settings line"><label for="source">动作来源</label><select id="source"><option value="manual">模拟步频</option><option id="deviceOption" value="device">手机传感器</option><option value="file">回放运动记录</option></select>
+        <div id="manual"><input type="range" id="cadence" min="13" max="216" value="168" aria-label="模拟步频"><output id="manualRate">168</output></div>
+        <div id="sourceNote" hidden></div>
+        <input type="file" id="trace" accept="text/csv,.csv,.zip,application/zip" hidden>
+      </div>
+      <p class="note" id="deviceHint" hidden></p>
+    </section>
+    <section class="player">
+      <div class="identity">
+        <div class="cover"><div class="disc"></div><i data-icon="pulse"></i></div>
+        <div class="track"><h2 id="title">添加本地歌曲</h2><p id="metadata">支持音频和带音轨的 MP4</p></div>
+        <div class="factor"><strong id="speed">1.000×</strong><small id="status">待开始</small></div>
+      </div>
+      <div class="timeline">
+        <canvas id="wave" aria-hidden="true"></canvas><input id="seek" type="range" min="0" max="1" step=".01" value="0" aria-label="播放进度">
+      </div>
+      <div class="line times"><time id="position">00:00</time><time id="length">00:00</time></div>
+      <div class="transport">
+        <button id="mode" class="bare" aria-label="切换播放顺序"></button>
+        <div class="buttons">
+          <button class="bare" id="prev" aria-label="上一首"><i data-icon="prev"></i></button>
+          <button id="play" aria-label="开始运动并播放"><i data-icon="play"></i></button>
+          <button class="bare" id="next" aria-label="下一首"><i data-icon="next"></i></button>
+        </div>
+        <button id="stop" disabled><i data-icon="stop"></i>结束并保存</button>
+      </div>
+      <audio id="audio" playsinline preload="metadata"></audio>
+    </section>
+  </div>
+  <div class="right">
+    <section class="library">
+      <div class="line"><h2><i data-icon="queue"></i>播放列表</h2><button id="create" class="bare"><i data-icon="plus"></i>新建歌单</button></div>
+      <div class="line listChoice"><select id="list" aria-label="当前歌单"><option value="">全部歌曲</option></select><button id="edit" class="bare" hidden>编辑</button><span id="count">0 首</span></div>
+      <div id="songs"></div><div id="progress" role="status"></div>
+    </section>
+    <section class="options">
+      <div class="line"><h2><i data-icon="tune"></i>跟拍设置</h2><button id="help" class="bare" aria-label="使用说明"><i data-icon="info"></i></button></div>
+      <div class="segments" role="group" aria-label="调速策略">
+        <button data-policy="-1">逐拍</button><button data-policy="5">轻调 ±5%</button><button data-policy="0">原速</button>
+      </div>
+      <div id="gridNote" class="note"></div>
+      <div class="line setting"><label for="delay">耳机延迟</label><input type="range" min="-300" max="500" step="10" id="delay" value="0"><output id="delayValue">0 ms</output></div>
+      <div class="line setting"><label id="awakeLabel" for="awake">屏幕常亮</label><input type="checkbox" id="awake" role="switch"></div>
+      <div class="line setting" id="calibration" hidden><label for="calibrate">开始时空转校准 8 秒</label><input type="checkbox" id="calibrate" role="switch"></div>
+    </section>
+  </div>
+</main>
+<footer><span><i data-icon="lock"></i>导入的音乐和运动记录保存在本机</span><span>STRIDE PULSE　0.4.0</span></footer>
+<div id="notice" role="status" hidden></div>
+<dialog id="editor">
+  <div class="line"><h2 id="editTitle">新建歌单</h2><button class="bare" data-close aria-label="关闭"><i data-icon="close"></i></button></div>
+  <input type="text" id="name" placeholder="歌单名称" maxlength="36" autocomplete="off">
+  <p>按勾选顺序播放，可上下移动排序。</p>
+  <div id="choices"></div>
+  <div class="line actions"><button class="danger" id="deleteList">删除歌单</button><button class="primary" id="saveList">保存歌单</button></div>
+</dialog>
+<dialog id="sheet"><div class="line"><h2 id="sheetTitle"></h2><button class="bare" data-close aria-label="关闭"><i data-icon="close"></i></button></div><div id="body"></div></dialog>
+<script src="engine.js"></script><script src="app.js"></script>
+</body></html>
