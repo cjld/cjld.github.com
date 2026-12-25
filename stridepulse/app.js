@@ -100,22 +100,52 @@ async function storeTrack(file,title,id=handle(),created=Date.now(),grid=null){
   tracks.push(t);
   return t;
 }
-async function syncPresets(){
-  if(native||!document.documentElement.dataset.presets)return;
-  const presets=JSON.parse(document.documentElement.dataset.presets);
-  const missing=presets.filter(p=>!tracks.some(t=>t.id===p.id));
-  const failed=[];
-  for(const p of missing){
-    text('progress','载入内置歌曲 · '+p.title);
-    try{
-      const response=await fetch(p.src);
-      if(!response.ok)throw Error();
-      const file=await response.blob();
-      if(!file.size)throw Error();
-      await storeTrack(file,p.title,p.id,p.created,p.info);
-    }catch{failed.push(p.title)}
+async function presetPresent(p){
+  if(tracks.some(t=>t.id===p.id))return true;
+  // Preserve the ID, playlists and tempo edits of an identical manual import.
+  if(!p.sha256||!crypto.subtle)return false;
+  for(const t of tracks){
+    if(Math.abs(t.duration-p.info.duration)>.5)continue;
+    const file=t.temp||await read('files',t.id);
+    if(file?.size===p.size&&await fileHash(file)===p.sha256)return true;
   }
-  text('progress',failed.length?'未能载入 '+failed.join('、')+'，可刷新重试':'');
+  return false;
+}
+async function fileHash(file){
+  const bytes=new Uint8Array(await crypto.subtle.digest('SHA-256',await file.arrayBuffer()));
+  return Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
+}
+async function loadPreset(p){
+  const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),45000);
+  try{
+    const response=await fetch(p.src,{signal:controller.signal,mode:'same-origin'});
+    if(!response.ok)throw Error('download');
+    const raw=await response.blob();
+    if(!raw.size||p.size&&raw.size!==p.size)throw Error('size');
+    if(p.sha256&&crypto.subtle&&await fileHash(raw)!==p.sha256)throw Error('file');
+    const file=p.type&&p.type!==raw.type?raw.slice(0,raw.size,p.type):raw;
+    await storeTrack(file,p.title,p.id,p.created,p.info);
+  }finally{clearTimeout(timer)}
+}
+async function syncPresets(){
+  const data=document.body.dataset.presets||document.documentElement.dataset.presets;
+  if(native||!data)return;
+  try{
+    const missing=[];
+    for(const p of JSON.parse(data))if(!await presetPresent(p))missing.push(p);
+    if(!missing.length)return;
+    if(!tracks.length){
+      text('title','正在载入内置歌曲…');text('metadata',missing.map(p=>p.title.split(' · ')[0]).join(' / '));
+    }
+    text('progress','首次载入内置歌曲…');
+    const results=await Promise.allSettled(missing.map(loadPreset));
+    const failed=missing.filter((p,i)=>results[i].status==='rejected');
+    const full=results.some(r=>r.reason?.name==='QuotaExceededError');
+    const message=full?'本地空间不足，请清理后刷新':failed.length?'未能载入 '+failed.map(p=>p.title).join('、')+'，请联网刷新重试':'';
+    text('progress',message);
+    if(message)toast(message);
+    else if(state.active)toast('内置歌曲已加入「全部歌曲」');
+  }catch{toast('内置歌曲暂时无法载入，仍可使用本地曲库')}
 }
 async function addFiles(files){
   if(loading||active||!files.length)return;

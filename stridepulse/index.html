@@ -9,7 +9,7 @@
 <link rel="icon" href="icon.svg"><link rel="apple-touch-icon" href="icon-192.png">
 <link rel="manifest" href="app.webmanifest"><link rel="stylesheet" href="style.css">
 </head>
-<body>
+<body data-presets="[{&quot;src&quot;:&quot;./champion.mp3&quot;,&quot;id&quot;:&quot;local-champion&quot;,&quot;title&quot;:&quot;冠军 · 南征北战NZBZ&quot;,&quot;type&quot;:&quot;audio/mpeg&quot;,&quot;created&quot;:-1,&quot;info&quot;:{&quot;bpm&quot;:172,&quot;offset&quot;:305.78675300078356,&quot;duration&quot;:253.91127083333333,&quot;levels&quot;:[6,8,9,22,29,21,24,25,23,25,22,23,24,24,27,66,90,68,83,84,67,60,56,66,58,76,76,67,67,93,97,93,83,94,85,87,92,84,88,88,90,91,94,93,91,97,95,100,100,99,97,93,98,97,92,94,97,93,93,93,89,92,92,88,99,91,93,89,90,91,85,93,92,92,93,100,79,89,94,100,100,93,100,95,97,96,89,93,94,98,71,95,92,86,83,86,81,71,79,79,89,76,81,57,80,84,77,84,94,97,95,91,91,89,94,91,88,91,91,97,87,92,100,91,92,95,92,95,96,91,93,100,98,92,89,95,93,96,93,91,92,95,85,90,100,90,96,89,98,83,96,90,90,94,97,86,82,93,93,89,97,90,94,87,94,93,90,89,90,90,90,94,93,96,100,96,90,92,90,84,90,90,83,88,94,86,84,98,99,93,90,91,94,93,94,88,90,93,96,91,89,67,61,62,67,48,63,70,46,71,55,78,51,68,66,65,83,87,74,80,91,71,80,91,81,90,93,100,100,98,94,100,91,94,94,95,92,98,90,96,99,98,92,100,92,95,93,93,92,94,93,89,93,93,99,98,92,93,89,93,98,88,96,97,97,94,97,96,90,92,94,93,92,99,89,92,94,95,94,96,85,70,55,40,39,29,42,30,32,26,56,46,38,52,19,5,3,2,1,0]},&quot;size&quot;:4063531,&quot;sha256&quot;:&quot;d060d95ba978bd9e4777ac6bbb7c6e2d12026d4ec065bd7e78da10e5c6a68ab4&quot;},{&quot;src&quot;:&quot;./nvda.m4a&quot;,&quot;id&quot;:&quot;local-test&quot;,&quot;title&quot;:&quot;N.V.D.A.&quot;,&quot;type&quot;:&quot;audio/mp4&quot;,&quot;created&quot;:0,&quot;info&quot;:{&quot;bpm&quot;:129,&quot;offset&quot;:138.47337665128947,&quot;duration&quot;:227.11466666666666,&quot;levels&quot;:[80,56,55,68,64,59,70,61,68,74,62,59,57,60,64,66,59,51,66,64,58,63,78,70,61,58,55,61,56,92,90,64,61,59,66,57,63,64,55,50,60,73,69,56,61,68,62,57,59,60,52,67,56,64,67,58,67,66,60,68,65,66,52,69,72,56,57,73,71,69,74,57,61,60,49,59,65,83,70,65,67,77,65,57,58,56,65,55,70,48,54,76,64,58,57,59,61,54,67,62,59,60,56,61,67,63,48,51,53,60,67,68,62,59,58,59,65,60,66,57,71,59,59,79,64,82,57,60,65,60,67,74,61,63,63,75,70,83,68,61,79,70,68,87,57,73,65,74,66,49,64,66,74,68,61,83,86,55,59,61,51,72,72,70,85,61,81,59,66,71,51,60,65,56,74,70,75,68,60,66,69,67,66,87,63,81,75,60,78,60,68,71,71,78,83,81,90,74,73,65,71,93,68,63,61,85,63,69,59,79,69,62,65,75,68,82,56,75,63,85,65,70,73,71,77,80,88,73,86,86,65,97,73,76,84,91,81,60,58,70,49,77,61,61,81,52,81,78,82,84,93,88,82,79,82,77,81,91,91,77,86,78,75,83,83,78,94,78,81,85,83,74,81,78,88,82,77,89,75,80,79,81,83,73,100,77,77,82,81,74,88,73,79,81,70,80,79,80,71,9]},&quot;size&quot;:1860927,&quot;sha256&quot;:&quot;4bfb18dc756ef423696eb1cf4c54fb0fde6b828b7f046cd3cf9ab46f2ccc2e5c&quot;}]">
 <header>
   <div class="brand"><img src="icon.svg" alt="" width="38" height="38"><h1>踏频</h1><span>STRIDE PULSE</span></div>
   <nav><button id="history" class="muted"><i data-icon="history"></i>记录</button><button id="import" class="primary"><i data-icon="plus"></i>导入歌曲</button></nav>
@@ -73,7 +73,7 @@
     </section>
   </div>
 </main>
-<footer><span><i data-icon="lock"></i>导入的音乐和运动记录保存在本机</span><span>STRIDE PULSE　0.4.0</span></footer>
+<footer><span><i data-icon="lock"></i>导入的音乐和运动记录保存在本机</span><span>STRIDE PULSE　0.4.1</span></footer>
 <div id="notice" role="status" hidden></div>
 <dialog id="editor">
   <div class="line"><h2 id="editTitle">新建歌单</h2><button class="bare" data-close aria-label="关闭"><i data-icon="close"></i></button></div>
@@ -83,5 +83,5 @@
   <div class="line actions"><button class="danger" id="deleteList">删除歌单</button><button class="primary" id="saveList">保存歌单</button></div>
 </dialog>
 <dialog id="sheet"><div class="line"><h2 id="sheetTitle"></h2><button class="bare" data-close aria-label="关闭"><i data-icon="close"></i></button></div><div id="body"></div></dialog>
-<script src="engine.js"></script><script src="app.js"></script>
+<script src="engine.js"></script><script src="app.js?v=041"></script>
 </body></html>
